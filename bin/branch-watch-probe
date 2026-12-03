@@ -5,6 +5,9 @@ set -uo pipefail
 umask 077
 
 export GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0 GIT_NO_REPLACE_OBJECTS=1
+# Never execute transport commands supplied by the selected checkout or an
+# inherited Git SSH override. Personal OpenSSH config and agents still work.
+export GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10' GIT_SSH_VARIANT=ssh
 
 CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/branch-watch.json"
 STATE_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/branch-watch-state.json"
@@ -92,7 +95,7 @@ probe_repository() {
   local repo_index="$1"
   local record repo_id repo_name repo_label configured_path dir remote repo_notifications
   local checkout refs remote_rc shallow auto_branch branches branch_record branch branch_label
-  local default_branch state message local_sha remote_sha lr rl ssh_command
+  local default_branch state message local_sha remote_sha lr rl
   local -a patterns=()
 
   record="$(jq -c ".repositories[$repo_index]" <<<"$config")"
@@ -133,19 +136,11 @@ probe_repository() {
     checkout="(detached HEAD)"
   fi
   shallow="$(git_read -C "$dir" rev-parse --is-shallow-repository 2>/dev/null)" || shallow=unknown
-  # Preserve an explicit environment override or the repository's own
-  # core.sshCommand, then add the non-interactive OpenSSH safety options.
-  ssh_command="${GIT_SSH_COMMAND:-}"
-  if [ -z "$ssh_command" ]; then
-    ssh_command="$(git_read -C "$dir" config --get core.sshCommand 2>/dev/null)" || ssh_command=""
-  fi
-  ssh_command="${ssh_command:-ssh} -o BatchMode=yes -o ConnectTimeout=10"
-
   # An empty branch list means “watch the remote's default branch”. --symref
   # obtains its actual name (main, master, trunk, …) without assuming one.
   if [ "$(jq length <<<"$branches")" -eq 0 ]; then
     auto_branch=true
-    refs="$(GIT_SSH_COMMAND="$ssh_command" git_read -C "$dir" ls-remote --symref -- "$remote" HEAD 2>/dev/null)" || remote_rc=$?
+    refs="$(git_read -C "$dir" ls-remote --symref -- "$remote" HEAD 2>/dev/null)" || remote_rc=$?
     default_branch="$(awk '$1=="ref:" && $3=="HEAD" {sub("refs/heads/", "", $2); print $2; exit}' <<<"$refs")"
     [ -n "$default_branch" ] || default_branch="default"
     branch_label="$(printf '%s' "$default_branch" | cut -c1 | tr '[:lower:]' '[:upper:]')"
@@ -157,7 +152,7 @@ probe_repository() {
       fi
     done)
     if [ "${#patterns[@]}" -gt 0 ]; then
-      refs="$(GIT_SSH_COMMAND="$ssh_command" git_read -C "$dir" ls-remote --refs -- "$remote" "${patterns[@]}" 2>/dev/null)" || remote_rc=$?
+      refs="$(git_read -C "$dir" ls-remote --refs -- "$remote" "${patterns[@]}" 2>/dev/null)" || remote_rc=$?
     fi
   fi
 

@@ -1,7 +1,8 @@
-"""Real temporary Git repositories using file:// remotes only.
+"""Real temporary Git repositories without external network access.
 
 The probe itself never fetches. Fetches in tests prepare fixtures so ancestry
-classification can be verified independently of network access.
+classification can be verified independently of network access. SSH security
+tests use a fake ssh executable connected to a local git-upload-pack.
 """
 import concurrent.futures
 import json
@@ -376,32 +377,63 @@ class RepoWatchTests(unittest.TestCase):
         self.assertTrue(all(row["state"] == "error" for row in data["rows"]))
         self.assertLess(elapsed, 5)
 
-    def test_repository_ssh_command_is_preserved_and_made_noninteractive(self):
-        _, _, clone = self.make_repo("backend", "main")
-        self.git(clone, "config", "core.sshCommand", "ssh -i /tmp/branch-watch-test-key")
+    def test_ssh_queries_ignore_configured_and_inherited_transport_commands(self):
+        remote, _, clone = self.make_repo("backend", "main")
+        marker = self.box / "transport-command-executed"
+        untrusted_command = f'touch "{marker}"; /usr/bin/false'
+        self.git(clone, "config", "core.sshCommand", untrusted_command)
+        self.git(clone, "config", "ssh.variant", "plink")
+        self.git(clone, "remote", "set-url", "origin",
+                 "ssh://git@branch-watch.invalid:2222/repository")
         fake_bin = self.box / "ssh-bin"
         fake_bin.mkdir()
-        ssh_log = self.box / "ssh-command"
-        fake_git = fake_bin / "git"
-        fake_git.write_text(
-            '#!/bin/bash\n'
-            'if [[ " $* " == *" ls-remote "* && "$*" == *"inspect-ssh"* ]]; then\n'
-            '  printf "%s" "$GIT_SSH_COMMAND" >"$SSH_LOG"\n'
-            '  exit 1\n'
-            'fi\n'
-            'exec /usr/bin/git "$@"\n'
+        ssh_log = self.box / "ssh-arguments"
+        fake_ssh = fake_bin / "ssh"
+        fake_ssh.write_text(
+            '#!/usr/bin/python3\n'
+            'import json, os, sys\n'
+            'with open(os.environ["SSH_LOG"], "a") as f:\n'
+            '    f.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+            'os.execv("/usr/bin/git-upload-pack", '
+            '["git-upload-pack", os.environ["FIXTURE_REMOTE"]])\n'
         )
-        fake_git.chmod(0o755)
+        fake_ssh.chmod(0o755)
         self.env["PATH"] = f"{fake_bin}:/usr/bin:/bin"
         self.env["SSH_LOG"] = str(ssh_log)
-        self.env.pop("GIT_SSH_COMMAND")
-        self.write_config([{"name": "Backend", "path": str(clone),
-                            "remote": "inspect-ssh", "branches": ["main"]}])
-        self.result()
-        command = ssh_log.read_text()
-        self.assertIn("ssh -i /tmp/branch-watch-test-key", command)
-        self.assertIn("-o BatchMode=yes", command)
-        self.assertIn("-o ConnectTimeout=10", command)
+        self.env["FIXTURE_REMOTE"] = str(remote)
+        self.env["GIT_ALLOW_PROTOCOL"] = "file:ssh"
+        before = (self.git(clone, "show-ref"), self.git(clone, "count-objects", "-v"))
+        for inherited_override in (False, True):
+            self.env.pop("GIT_SSH_COMMAND", None)
+            self.env.pop("GIT_SSH", None)
+            self.env.pop("GIT_SSH_VARIANT", None)
+            if inherited_override:
+                self.env["GIT_SSH_COMMAND"] = untrusted_command
+                self.env["GIT_SSH"] = str(marker)
+                self.env["GIT_SSH_VARIANT"] = "plink"
+            for mode in ("auto", "explicit", "discovery"):
+                with self.subTest(inherited_override=inherited_override, mode=mode):
+                    if mode == "discovery":
+                        data = self.list_branches(clone)
+                        self.assertEqual(data["error"], "")
+                        self.assertEqual(data["defaultBranch"], "main")
+                        self.assertTrue(data["branches"][0]["remote"])
+                    else:
+                        self.write_config([{"name": "Backend", "path": str(clone),
+                                            "branches": [] if mode == "auto" else ["main"]}])
+                        row = self.result()["rows"][0]
+                        self.assertEqual((row["branch"], row["state"]), ("main", "current"))
+                    self.assertFalse(marker.exists(), "Untrusted SSH command executed")
+        calls = [json.loads(line) for line in ssh_log.read_text().splitlines()]
+        self.assertEqual(len(calls), 6)
+        for args in calls:
+            self.assertEqual(args[:4], ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+            self.assertIn("-p", args)
+            self.assertEqual(args[args.index("-p") + 1], "2222")
+            self.assertIn("git@branch-watch.invalid", args)
+        self.assertEqual(before, (self.git(clone, "show-ref"),
+                                  self.git(clone, "count-objects", "-v")))
+        self.assertFalse((clone / ".git" / "FETCH_HEAD").exists())
 
     def test_duplicate_repository_ids_get_distinct_result_keys(self):
         _, _, clone = self.make_repo("backend", "main")

@@ -5,6 +5,9 @@ set -uo pipefail
 umask 077
 
 export GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0 GIT_NO_REPLACE_OBJECTS=1
+# Never execute transport commands supplied by the selected checkout or an
+# inherited Git SSH override. Personal OpenSSH config and agents still work.
+export GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10' GIT_SSH_VARIANT=ssh
 
 repo_path=""
 remote="origin"
@@ -75,18 +78,12 @@ local_json="$(git_read -C "$repo_path" for-each-ref \
   | jq -Rsc 'split("\n") | map(select(length>0)) | unique')" \
   || fail "Local branches could not be read"
 
-ssh_command="${GIT_SSH_COMMAND:-}"
-if [ -z "$ssh_command" ]; then
-  ssh_command="$(git_read -C "$repo_path" config --get core.sshCommand 2>/dev/null)" || ssh_command=""
-fi
-ssh_command="${ssh_command:-ssh} -o BatchMode=yes -o ConnectTimeout=10"
-
 runtime_tmp="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
 remote_output="$(mktemp "$runtime_tmp/branch-watch-branches.XXXXXX")" \
   || fail "Temporary branch data could not be created"
 trap 'rm -f "$remote_output"' EXIT
 
-GIT_SSH_COMMAND="$ssh_command" git_read -C "$repo_path" ls-remote --symref -- \
+git_read -C "$repo_path" ls-remote --symref -- \
   "${remote:-origin}" HEAD 'refs/heads/*' 2>/dev/null \
   | head -c 262145 >"$remote_output"
 remote_status="${PIPESTATUS[0]}"

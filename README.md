@@ -251,6 +251,13 @@ both work. Queries are non-interactive:
 - SSH `BatchMode=yes`
 - per-command and whole-probe timeouts
 
+Both status checks and branch discovery use a fixed OpenSSH command and variant.
+Git `core.sshCommand`, `ssh.variant`, and inherited `GIT_SSH_COMMAND`, `GIT_SSH`,
+and `GIT_SSH_VARIANT` overrides are not honored. This prevents a selected
+checkout's SSH command from executing during a read-only check. Configure custom
+keys and host aliases in your personal `~/.ssh/config` instead; SSH agents remain
+supported.
+
 Your SSH agent or credential helper must already be ready. Branch Watch does not
 store credentials. Custom `ext::` transports are disabled; normal `file`,
 `ssh`, `http`, `https`, and `git` transports are allowed.
